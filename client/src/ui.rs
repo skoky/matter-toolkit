@@ -158,7 +158,7 @@ fn overview_footer(app: &App) -> Paragraph<'static> {
     Paragraph::new(vec![
         Line::from(Span::styled(app.status.clone(), status_style(app.status_kind))),
         Line::from(Span::styled(
-            "Tab/←/→ switch pane  ↑↓ select  r refresh  c commission  Enter/m manage  q quit",
+            "Tab/←/→ switch pane  ↑↓ select  r refresh  c commission  p pair by address  Enter/m manage  q quit",
             Style::new().dim(),
         )),
     ])

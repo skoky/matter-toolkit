@@ -65,6 +65,38 @@ pub async fn start_commission(
     })
 }
 
+pub async fn start_commission_by_address(
+    state: &AppState,
+    address: &str,
+    pin: u32,
+) -> Result<PendingCommission> {
+    ensure_credentials(state)?;
+
+    let cm: Arc<dyn CertManager> = certmanager::FileCertManager::load(CERT_PATH)?;
+    let transport = transport::Transport::new(DEFAULT_LOCAL_ADDRESS).await?;
+    let controller = controller::Controller::new(&cm, &transport, cm.get_fabric_id())?;
+    let connection = transport.create_connection(address).await;
+    let node_id = state.next_node_id();
+
+    let mut connection = controller
+        .commission(&connection, pin, node_id, state.controller_id)
+        .await?;
+
+    let detected_label = detect_device_label(&mut connection, 0)
+        .await
+        .unwrap_or_else(|| address.to_string());
+    let endpoints = load_endpoints(&mut connection).await.unwrap_or_default();
+
+    Ok(PendingCommission {
+        connection,
+        node_id,
+        address: address.to_string(),
+        device_label: detected_label,
+        fabric_label: state.fabric_label.clone(),
+        endpoints,
+    })
+}
+
 pub async fn connect_known_device(
     state: &AppState,
     device: &crate::state::KnownDevice,

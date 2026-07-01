@@ -9,7 +9,7 @@ use crate::state::AppState;
 use crate::types::{CommissionableDevice, CommissionedDevice};
 use crate::utils::{first_socket_addr, parse_device_type_name, parse_vendor_product, sort_ips, trim_service_name};
 
-const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn scan_network(
     state: &AppState,

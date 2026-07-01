@@ -108,6 +108,8 @@ pub struct ActionOption {
 
 pub enum SubmitAction {
     CommissionSetupCode { device_index: usize },
+    CommissionByCodeAddress,
+    CommissionByCodeSetupCode { address: String },
     RenameEndpoint { endpoint_index: usize },
     ChangeFabricLabel,
 }
@@ -120,6 +122,10 @@ pub enum PendingTask {
     RefreshScan,
     StartCommission {
         device_index: usize,
+        setup_code: String,
+    },
+    StartCommissionByAddress {
+        address: String,
         setup_code: String,
     },
     OpenSelectedCommissioned,

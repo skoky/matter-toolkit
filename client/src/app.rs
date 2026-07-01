@@ -143,6 +143,14 @@ impl App {
                     }));
                 }
             }
+            KeyCode::Char('p') => {
+                self.modal = Some(Modal::Input(InputDialog {
+                    title: "Pair by Address".to_string(),
+                    value: String::new(),
+                    help: "Enter device address as IP:port (e.g. 192.168.1.100:5540)".to_string(),
+                    submit: SubmitAction::CommissionByCodeAddress,
+                }));
+            }
             KeyCode::Char('m') | KeyCode::Enter => {
                 if self.focus == FocusPane::Commissioned && !self.commissioned.is_empty() {
                     self.queue_task(
@@ -415,6 +423,24 @@ impl App {
                     "Starting commissioning...",
                 );
             }
+            SubmitAction::CommissionByCodeAddress => {
+                let address = dialog.value.trim().to_string();
+                self.modal = Some(Modal::Input(InputDialog {
+                    title: "Pair by Address — Setup Code".to_string(),
+                    value: String::new(),
+                    help: "Enter setup code: 8-digit passcode, manual pairing code, or MT: QR payload".to_string(),
+                    submit: SubmitAction::CommissionByCodeSetupCode { address },
+                }));
+            }
+            SubmitAction::CommissionByCodeSetupCode { address } => {
+                self.queue_task(
+                    PendingTask::StartCommissionByAddress {
+                        address,
+                        setup_code: dialog.value,
+                    },
+                    "Starting commissioning...",
+                );
+            }
             SubmitAction::RenameEndpoint { endpoint_index } => {
                 let Screen::Manage(manage) = &mut self.screen else {
                     return Ok(());
@@ -498,6 +524,20 @@ impl App {
                 self.status = format!("Commissioning {}...", device.display_name);
                 self.status_kind = StatusKind::Progress;
                 let pending = matter::start_commission(&self.state, &device, pin).await?;
+                let device_name = pending.device_label.clone();
+                self.modal = Some(Modal::CommissionDeviceName {
+                    pending,
+                    value: device_name,
+                });
+            }
+            PendingTask::StartCommissionByAddress {
+                address,
+                setup_code,
+            } => {
+                let pin = setup_code::parse_setup_code(setup_code.trim())?;
+                self.status = format!("Commissioning {}...", address);
+                self.status_kind = StatusKind::Progress;
+                let pending = matter::start_commission_by_address(&self.state, &address, pin).await?;
                 let device_name = pending.device_label.clone();
                 self.modal = Some(Modal::CommissionDeviceName {
                     pending,
