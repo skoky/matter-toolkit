@@ -15,7 +15,7 @@ use crate::utils::first_socket_addr;
 
 pub const CERT_PATH: &str = "./pem";
 const DEFAULT_FABRIC_ID: u64 = 0x110;
-const DEFAULT_LOCAL_ADDRESS: &str = "0.0.0.0:0";
+pub const DEFAULT_LOCAL_ADDRESS: &str = "0.0.0.0:0";
 
 pub fn ensure_credentials(state: &AppState) -> Result<()> {
     if !Path::new(CERT_PATH).exists() {

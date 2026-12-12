@@ -1,4 +1,6 @@
 mod app;
+#[cfg(feature = "ble")]
+mod ble;
 mod matter;
 mod network;
 mod setup_code;

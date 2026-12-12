@@ -84,6 +84,7 @@ pub struct InputDialog {
     pub title: String,
     pub value: String,
     pub help: String,
+    pub secret: bool,
     pub submit: SubmitAction,
 }
 
@@ -110,6 +111,12 @@ pub enum SubmitAction {
     CommissionSetupCode { device_index: usize },
     RenameEndpoint { endpoint_index: usize },
     ChangeFabricLabel,
+    #[cfg(feature = "ble")]
+    BleSetupCode,
+    #[cfg(feature = "ble")]
+    BleWifiSsid { setup_code: String },
+    #[cfg(feature = "ble")]
+    BleWifiPassword { setup_code: String, ssid: String },
 }
 
 pub enum ConfirmAction {
@@ -121,6 +128,12 @@ pub enum PendingTask {
     StartCommission {
         device_index: usize,
         setup_code: String,
+    },
+    #[cfg(feature = "ble")]
+    StartBleCommission {
+        setup_code: String,
+        ssid: String,
+        password: String,
     },
     OpenSelectedCommissioned,
     EndpointOn {

@@ -137,11 +137,22 @@ impl App {
                         title: "Commission Device".to_string(),
                         value: String::new(),
                         help: "Enter setup code: 8-digit passcode, manual pairing code, or MT: QR payload".to_string(),
+                        secret: false,
                         submit: SubmitAction::CommissionSetupCode {
                             device_index: self.selected_commissionable,
                         },
                     }));
                 }
+            }
+            #[cfg(feature = "ble")]
+            KeyCode::Char('w') => {
+                self.modal = Some(Modal::Input(InputDialog {
+                    title: "Commission over BLE + Wi-Fi".to_string(),
+                    value: String::new(),
+                    help: "Enter manual pairing code or MT: QR payload (an 8-digit passcode is not enough over BLE)".to_string(),
+                    secret: false,
+                    submit: SubmitAction::BleSetupCode,
+                }));
             }
             KeyCode::Char('m') | KeyCode::Enter => {
                 if self.focus == FocusPane::Commissioned && !self.commissioned.is_empty() {
@@ -208,6 +219,7 @@ impl App {
                         title: format!("Rename Endpoint {}", ep.id),
                         value: default,
                         help: "Local alias stored by this client only".to_string(),
+                        secret: false,
                         submit: SubmitAction::RenameEndpoint {
                             endpoint_index: manage.selected_endpoint,
                         },
@@ -219,6 +231,7 @@ impl App {
                     title: "Update Fabric Label".to_string(),
                     value: self.state.fabric_label.clone(),
                     help: "This label is written to the device's fabric entry".to_string(),
+                    secret: false,
                     submit: SubmitAction::ChangeFabricLabel,
                 }));
             }
@@ -445,6 +458,41 @@ impl App {
                     "Updating fabric label...",
                 );
             }
+            #[cfg(feature = "ble")]
+            SubmitAction::BleSetupCode => {
+                let setup_code = dialog.value.trim().to_string();
+                setup_code::parse_ble_setup_code(&setup_code)?;
+                self.modal = Some(Modal::Input(InputDialog {
+                    title: "Commission over BLE + Wi-Fi".to_string(),
+                    value: String::new(),
+                    help: "Wi-Fi network name (SSID) the device should join".to_string(),
+                    secret: false,
+                    submit: SubmitAction::BleWifiSsid { setup_code },
+                }));
+            }
+            #[cfg(feature = "ble")]
+            SubmitAction::BleWifiSsid { setup_code } => {
+                let ssid = dialog.value.trim().to_string();
+                anyhow::ensure!(!ssid.is_empty(), "Wi-Fi network name is empty");
+                self.modal = Some(Modal::Input(InputDialog {
+                    title: "Commission over BLE + Wi-Fi".to_string(),
+                    value: String::new(),
+                    help: format!("Wi-Fi password for \"{ssid}\" (sent to the device only, not stored)"),
+                    secret: true,
+                    submit: SubmitAction::BleWifiPassword { setup_code, ssid },
+                }));
+            }
+            #[cfg(feature = "ble")]
+            SubmitAction::BleWifiPassword { setup_code, ssid } => {
+                self.queue_task(
+                    PendingTask::StartBleCommission {
+                        setup_code,
+                        ssid,
+                        password: dialog.value,
+                    },
+                    "Commissioning over BLE: scanning (up to 30 s), then provisioning Wi-Fi...",
+                );
+            }
         }
         Ok(())
     }
@@ -498,6 +546,23 @@ impl App {
                 self.status = format!("Commissioning {}...", device.display_name);
                 self.status_kind = StatusKind::Progress;
                 let pending = matter::start_commission(&self.state, &device, pin).await?;
+                let device_name = pending.device_label.clone();
+                self.modal = Some(Modal::CommissionDeviceName {
+                    pending,
+                    value: device_name,
+                });
+            }
+            #[cfg(feature = "ble")]
+            PendingTask::StartBleCommission {
+                setup_code,
+                ssid,
+                password,
+            } => {
+                self.status = format!("Commissioning over BLE, Wi-Fi \"{ssid}\"...");
+                self.status_kind = StatusKind::Progress;
+                let pending =
+                    crate::ble::start_commission_ble(&self.state, &setup_code, &ssid, &password)
+                        .await?;
                 let device_name = pending.device_label.clone();
                 self.modal = Some(Modal::CommissionDeviceName {
                     pending,
