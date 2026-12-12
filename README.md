@@ -4,11 +4,18 @@ This repository contains two example applications written in Rust. The `bridge` 
 
 Commissioning is currently only implemented for devices already connected to the same Wi-Fi network. Bluetooth commissioning is TBD.
 
-For terminology and more information, see the [CSA's Matter website](https://csa-iot.org/all-solutions/matter/). The code uses a Rust-based implementation of the protocol, utilizing the crate `rs-matter` for the bridge and `mattc` for the client.
+For terminology and more information, see the [CSA's Matter website](https://csa-iot.org/all-solutions/matter/). The code uses a Rust-based implementation of the protocol, utilizing the crate `rs-matter` for the bridge and `matc` for the client.
 
 Both the bridge and client have only been tested on Ubuntu Linux (x86-64) and Raspberry Pi (arm64). The OS is important here because of the implementation of mDNS, which Matter uses for broadcasting commissionable devices. The bridge uses the built-in mDNS responder of the `rs-matter` stack, which picks the network interface automatically (it prefers an interface with both IPv4 and link-local IPv6 addresses). The `rs-matter` crate has other mDNS implementations (Avahi, systemd-resolved, zeroconf) that can be swapped in for other operating systems.
 
 The CSA requires production devices to be certified. This example is, of course, not certified. When commissioning—i.e., pairing with standard products like Siri or Alexa—they will warn you about the missing certification. This is just a formality, and you can continue the commissioning process.
+
+## Supported Matter version
+
+Both apps target **Matter 1.6**:
+
+* `bridge`: `rs-matter` 0.5.1 reports Matter specification version 1.6.0.0 and Data Model revision 21, and its clusters and device types are generated from the Matter 1.6 data model.
+* `client`: `matc` (commit `c73cda0`) generates its cluster codecs from the Matter 1.6 data model XML.
 
 # Bridge Example
 
