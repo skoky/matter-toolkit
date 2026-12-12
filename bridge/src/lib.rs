@@ -2,44 +2,41 @@
 
 use core::pin::pin;
 
-use std::net::UdpSocket;
-
-use rand::RngCore;
+use rand::Rng;
 
 use rs_matter::crypto::{Crypto, default_crypto};
+use rs_matter::dm::clusters::app::on_off::{self, OnOffHooks as _};
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
-use rs_matter::dm::clusters::net_comm::SharedNetworks;
-use rs_matter::dm::clusters::on_off::{self, OnOffHooks};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-use rs_matter::dm::devices::{DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_ON_OFF_LIGHT};
-use rs_matter::dm::endpoints;
-use rs_matter::dm::events::Events;
+use rs_matter::dm::devices::{
+    DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_ROOT_NODE,
+};
+use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::networks::eth::EthNetwork;
-use rs_matter::dm::subscriptions::Subscriptions;
 use rs_matter::dm::{
-    Access, Async, AsyncHandler, AsyncMetadata, Attribute, Cluster, DataModel, Dataver,
-    EmptyHandler, Endpoint, EpClMatcher, Handler, InvokeContext, Node, NonBlockingHandler, Quality,
-    ReadContext, ReadReply, Reply, WriteContext,
+    Access, Async, Attribute, Cluster, DataModel, Dataver, DeviceType, EmptyHandler, Endpoint, Handler,
+    InvokeContext, MatchContext, Node, NonBlockingHandler, Quality, ReadContext, ReadReply, Reply,
+    WriteContext,
 };
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::pairing::DiscoveryCapabilities;
-use rs_matter::persist::{DirKvBlobStore, SharedKvBlobStore};
-use rs_matter::respond::DefaultResponder;
-use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
+use rs_matter::persist::{DirKvBlobStore, VENDOR_KEYS_START};
+use rs_matter::stack::MatterStack;
+use rs_matter::stack::eth::PreexistingEthernet;
+use rs_matter::stack::net::std::StdNetStack;
 use rs_matter::tlv::{TLVBuilderParent, Utf8StrBuilder};
-use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
-use rs_matter::utils::storage::pooled::PooledBuffers;
-use rs_matter::{MATTER_PORT, Matter, clusters, devices, with};
+use rs_matter::transport::network::mdns::builtin::BuiltinMdns;
+use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::{Matter, clusters, devices, with};
 
 pub use rs_matter::dm::clusters::decl::bridged_device_basic_information::{
     self, ClusterHandler as _, KeepActiveRequest,
 };
-use rs_matter::pairing::qr::QrTextType;
+
+use static_cell::StaticCell;
 
 mod light_on_off;
-mod mdns;
 
 use light_on_off::{LightOnOffHandler, LightOnOffLogic, create_light_handler};
 
@@ -50,107 +47,66 @@ const OTA_REQUESTOR_CLUSTER_ID: u32 = 0x002A;
 /// Attribute identifier for the default OTA provider list.
 const OTA_REQUESTOR_DEFAULT_PROVIDERS_ATTR_ID: u32 = 0;
 
+/// The bump allocator size of the Matter stack, in bytes.
+const BUMP_SIZE: usize = 32 * 1024;
+
+/// The stack is allocated statically to avoid program stack blowups.
+static MATTER_STACK: StaticCell<MatterStack<BUMP_SIZE, EthNetwork>> = StaticCell::new();
+
 /// Starts the bridge inside the current Tokio runtime.
 pub async fn run_bridge() -> Result<(), Error> {
-    let mut matter = Matter::new_default(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
+    let stack = MATTER_STACK.uninit().init_with(MatterStack::init(
+        &TEST_DEV_DET,
+        TEST_DEV_COMM,
+        &TEST_DEV_ATT,
+    ));
 
-    let mut events: Events = Events::new_default();
+    let mut store = DirKvBlobStore::new(std::env::current_dir()?.join(".matter_kvs"));
 
-    let mut kv_buf = [0; 4096];
-    let mut kv = DirKvBlobStore::new(std::env::current_dir()?.join(".matter_kvs"));
-    matter.load_persist(&mut kv, &mut kv_buf).await?;
-    events.load_persist(&mut kv, &mut kv_buf).await?;
-
-    let buffers = PooledBuffers::<10, _>::new(0);
-    let subscriptions: Subscriptions = Subscriptions::new();
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     let mut rand = crypto.rand()?;
 
-    let second_light_enabled = second_light_enabled();
+    stack.startup(&crypto, &mut store).await?;
 
-    let on_off_handler_ep2 = create_light_handler(&mut rand, 2);
-    let on_off_handler_ep3 = create_light_handler(&mut rand, 3);
-
-    if second_light_enabled {
-        log::info!("Second light enabled");
-        let dm = DataModel::new(
-            &matter,
-            &crypto,
-            &buffers,
-            &subscriptions,
-            &events,
-            dm_second_light_enabled(rand, [&on_off_handler_ep2, &on_off_handler_ep3]),
-            SharedKvBlobStore::new(kv, kv_buf.as_mut_slice()),
-            SharedNetworks::new(EthNetwork::new_default()),
-        );
-
-        let responder = DefaultResponder::new(&dm);
-        let mut respond = pin!(responder.run::<4, 4>());
-        let mut dm_job = pin!(dm.run());
-
-        let socket = async_io::Async::<UdpSocket>::bind(MATTER_SOCKET_BIND_ADDR)?;
-        let mut mdns = pin!(mdns::run_mdns(&matter, &crypto));
-        let mut transport = pin!(matter.run(&crypto, &socket, &socket, &socket));
-
-        if !matter.is_commissioned() {
-            matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
-            matter.print_standard_qr_code(QrTextType::Unicode, DiscoveryCapabilities::IP)?;
-            save_pairing_files(&matter, DiscoveryCapabilities::IP);
-            matter.open_basic_comm_window(
-                MAX_COMM_WINDOW_TIMEOUT_SECS,
-                &crypto,
-                dm.change_notify(),
-            )?;
-        }
-
-        tokio::select! {
-            result = &mut transport => result,
-            result = &mut mdns => result,
-            result = &mut respond => result,
-            result = &mut dm_job => result,
-        }
-    } else {
-        let dm = DataModel::new(
-            &matter,
-            &crypto,
-            &buffers,
-            &subscriptions,
-            &events,
-            dm_handler_single_light(rand, [&on_off_handler_ep2]),
-            SharedKvBlobStore::new(kv, kv_buf.as_mut_slice()),
-            SharedNetworks::new(EthNetwork::new_default()),
-        );
-
-        let responder = DefaultResponder::new(&dm);
-        let mut respond = pin!(responder.run::<4, 4>());
-        let mut dm_job = pin!(dm.run());
-
-        let socket = async_io::Async::<UdpSocket>::bind(MATTER_SOCKET_BIND_ADDR)?;
-        let mut mdns = pin!(mdns::run_mdns(&matter, &crypto));
-        let mut transport = pin!(matter.run(&crypto, &socket, &socket, &socket));
-
-        if !matter.is_commissioned() {
-            matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
-            matter.print_standard_qr_code(QrTextType::Unicode, DiscoveryCapabilities::IP)?;
-            save_pairing_files(&matter, DiscoveryCapabilities::IP);
-            matter.open_basic_comm_window(
-                MAX_COMM_WINDOW_TIMEOUT_SECS,
-                &crypto,
-                dm.change_notify(),
-            )?;
-        }
-
-        tokio::select! {
-            result = &mut transport => result,
-            result = &mut mdns => result,
-            result = &mut respond => result,
-            result = &mut dm_job => result,
-        }
+    if !stack.matter().has_fabrics() {
+        save_pairing_files(stack.matter());
     }
+
+    let kv = stack.kv(store);
+
+    let second_light_enabled = second_light_enabled();
+    let node = if second_light_enabled {
+        log::info!("Second light enabled");
+        NODE_TWO_LIGHTS
+    } else {
+        NODE_SINGLE_LIGHT
+    };
+
+    let on_off_handler_ep2 = create_light_handler(&mut rand, 2, VENDOR_KEYS_START + 0x10);
+    let on_off_handler_ep3 = create_light_handler(&mut rand, 3, VENDOR_KEYS_START + 0x11);
+
+    let matter = pin!(stack.run_eth(
+        PreexistingEthernet::new(StdNetStack::new(), SysNetifs, &(), BuiltinMdns::new()),
+        &crypto,
+        data_model(
+            stack.matter(),
+            node,
+            rand,
+            &on_off_handler_ep2,
+            &on_off_handler_ep3
+        ),
+        kv,
+        (),
+    ));
+
+    matter.await
 }
 
-fn save_pairing_files(matter: &Matter, _disc_caps: DiscoveryCapabilities) {
-    let pairing_code = matter.dev_comm().compute_pretty_pairing_code();
+fn save_pairing_files(matter: &Matter) {
+    let Some(comm_data) = matter.dev_comm().passcode() else {
+        return;
+    };
+    let pairing_code = comm_data.compute_pretty_pairing_code();
     // https://project-chip.github.io/connectedhomeip/qrcode.html?data=MT%3A-24J042C000GM363000
 
     // let payload = match standard_qr_payload(matter, disc_caps) {
@@ -224,169 +180,107 @@ fn second_light_enabled() -> bool {
 }
 
 /// Static node metadata for the full bridge topology.
-const NODE_DETAILS_TWO_LIGHTS: Node<'static> = Node {
+const NODE_TWO_LIGHTS: Node<'static> = Node {
     endpoints: &[
-        Endpoint {
-            id: endpoints::ROOT_ENDPOINT_ID,
-            device_types: devices!(rs_matter::dm::devices::DEV_TYPE_ROOT_NODE),
-            clusters: clusters!(geth; OtaRequestorHandler::CLUSTER),
-        },
-        Endpoint {
-            id: 1,
-            device_types: devices!(DEV_TYPE_AGGREGATOR),
-            clusters: clusters!(desc::DescHandler::CLUSTER),
-        },
-        Endpoint {
-            // light 1
-            id: 2,
-            device_types: devices!(DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_BRIDGED_NODE),
-            clusters: clusters!(
-                desc::DescHandler::CLUSTER,
-                groups::GroupsHandler::CLUSTER,
-                BridgedHandler::CLUSTER,
-                LightOnOffLogic::CLUSTER
-            ),
-        },
-        Endpoint {
-            // light 2
-            id: 3,
-            device_types: devices!(DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_BRIDGED_NODE),
-            clusters: clusters!(
-                desc::DescHandler::CLUSTER,
-                groups::GroupsHandler::CLUSTER,
-                BridgedHandler::CLUSTER,
-                LightOnOffLogic::CLUSTER
-            ),
-        },
+        ROOT_ENDPOINT,
+        AGGREGATOR_ENDPOINT,
+        light_endpoint(2),
+        light_endpoint(3),
     ],
 };
 
-const NODE_SINGLE_LIGHT_ONLY: Node<'static> = Node {
-    endpoints: &[
-        Endpoint {
-            id: endpoints::ROOT_ENDPOINT_ID,
-            device_types: devices!(rs_matter::dm::devices::DEV_TYPE_ROOT_NODE),
-            clusters: clusters!(geth; OtaRequestorHandler::CLUSTER),
-        },
-        Endpoint {
-            id: 1,
-            device_types: devices!(DEV_TYPE_AGGREGATOR),
-            clusters: clusters!(desc::DescHandler::CLUSTER),
-        },
-        Endpoint {
-            // light 1 only
-            id: 2,
-            device_types: devices!(DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_BRIDGED_NODE),
-            clusters: clusters!(
-                desc::DescHandler::CLUSTER,
-                groups::GroupsHandler::CLUSTER,
-                BridgedHandler::CLUSTER,
-                LightOnOffLogic::CLUSTER
-            ),
-        },
-    ],
+/// Static node metadata for the single-light bridge topology.
+const NODE_SINGLE_LIGHT: Node<'static> = Node {
+    endpoints: &[ROOT_ENDPOINT, AGGREGATOR_ENDPOINT, light_endpoint(2)],
 };
 
-/// Builds the data model handler chain for the full bridge topology.
-fn dm_handler_single_light<'a>(
-    mut rand: impl RngCore + Copy,
-    on_off_handlers: [&'a LightOnOffHandler; 1],
-) -> impl AsyncMetadata + AsyncHandler + 'a {
-    (
-        NODE_SINGLE_LIGHT_ONLY,
-        endpoints::with_eth_sys(
-            &false,
-            &(),
-            &SysNetifs,
-            rand,
-            EmptyHandler
-                .chain(
-                    EpClMatcher::new(Some(1), Some(desc::DescHandler::CLUSTER.id)),
-                    Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(
-                        Some(endpoints::ROOT_ENDPOINT_ID),
-                        Some(OtaRequestorHandler::CLUSTER.id),
-                    ),
-                    Async(OtaRequestorHandler::new(Dataver::new_rand(&mut rand))),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(desc::DescHandler::CLUSTER.id)),
-                    Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(groups::GroupsHandler::CLUSTER.id)),
-                    Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(LightOnOffLogic::CLUSTER.id)),
-                    on_off::HandlerAsyncAdaptor(on_off_handlers[0]),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(BridgedHandler::CLUSTER.id)),
-                    Async(BridgedHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                ),
-        ),
-    )
+const ROOT_ENDPOINT: Endpoint<'static> = Endpoint::new(
+    ROOT_ENDPOINT_ID,
+    devices!(DEV_TYPE_ROOT_NODE),
+    clusters!(eth; OtaRequestorHandler::CLUSTER),
+);
+
+const AGGREGATOR_ENDPOINT: Endpoint<'static> = Endpoint::new(
+    1,
+    devices!(DEV_TYPE_AGGREGATOR),
+    clusters!(desc::DescHandler::CLUSTER),
+);
+
+const LIGHT_DEVICE_TYPES: &[DeviceType] = devices!(DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_BRIDGED_NODE);
+
+const LIGHT_CLUSTERS: &[Cluster<'static>] = clusters!(
+    desc::DescHandler::CLUSTER,
+    groups::GroupsHandler::CLUSTER,
+    BridgedHandler::CLUSTER,
+    LightOnOffLogic::CLUSTER
+);
+
+const fn light_endpoint(id: u16) -> Endpoint<'static> {
+    Endpoint::new(id, LIGHT_DEVICE_TYPES, LIGHT_CLUSTERS)
 }
 
-fn dm_second_light_enabled<'a>(
-    mut rand: impl RngCore + Copy,
-    on_off_handlers: [&'a LightOnOffHandler; 2],
-) -> impl AsyncMetadata + AsyncHandler + 'a {
+/// Builds the data model handler chain for the bridge.
+///
+/// Handlers for endpoint 3 are always present; they are only reachable when `node`
+/// declares that endpoint.
+fn data_model<'a>(
+    matter: &'a Matter<'a>,
+    node: Node<'static>,
+    mut rand: impl Rng + Copy,
+    on_off_ep2: &'a LightOnOffHandler,
+    on_off_ep3: &'a LightOnOffHandler,
+) -> impl DataModel + 'a {
     (
-        NODE_DETAILS_TWO_LIGHTS,
-        endpoints::with_eth_sys(
-            &false,
-            &(),
-            &SysNetifs,
-            rand,
-            EmptyHandler
-                .chain(
-                    EpClMatcher::new(Some(1), Some(desc::DescHandler::CLUSTER.id)),
-                    Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(
-                        Some(endpoints::ROOT_ENDPOINT_ID),
-                        Some(OtaRequestorHandler::CLUSTER.id),
-                    ),
-                    Async(OtaRequestorHandler::new(Dataver::new_rand(&mut rand))),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(desc::DescHandler::CLUSTER.id)),
-                    Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(groups::GroupsHandler::CLUSTER.id)),
-                    Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(LightOnOffLogic::CLUSTER.id)),
-                    on_off::HandlerAsyncAdaptor(on_off_handlers[0]),
-                )
-                .chain(
-                    EpClMatcher::new(Some(2), Some(BridgedHandler::CLUSTER.id)),
-                    Async(BridgedHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(Some(3), Some(desc::DescHandler::CLUSTER.id)),
-                    Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(Some(3), Some(groups::GroupsHandler::CLUSTER.id)),
-                    Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                )
-                .chain(
-                    EpClMatcher::new(Some(3), Some(LightOnOffLogic::CLUSTER.id)),
-                    on_off::HandlerAsyncAdaptor(on_off_handlers[1]),
-                )
-                .chain(
-                    EpClMatcher::new(Some(3), Some(BridgedHandler::CLUSTER.id)),
-                    Async(BridgedHandler::new(Dataver::new_rand(&mut rand)).adapt()),
-                ),
-        ),
+        node,
+        EmptyHandler
+            .chain(
+                |e, c| e == ROOT_ENDPOINT_ID && c != OTA_REQUESTOR_CLUSTER_ID,
+                Async(MatterStack::<0, EthNetwork>::root_handler(
+                    matter,
+                    &(),
+                    rand,
+                )),
+            )
+            .chain(
+                |e, c| e == ROOT_ENDPOINT_ID && c == OTA_REQUESTOR_CLUSTER_ID,
+                Async(OtaRequestorHandler::new(Dataver::new_rand(&mut rand))),
+            )
+            .chain(
+                |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
+                Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rand)).adapt()),
+            )
+            .chain(
+                |e, c| e == 2 && c == desc::DescHandler::CLUSTER.id,
+                Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
+            )
+            .chain(
+                |e, c| e == 2 && c == groups::GroupsHandler::CLUSTER.id,
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+            )
+            .chain(
+                |e, c| e == 2 && c == LightOnOffLogic::CLUSTER.id,
+                Async(on_off::HandlerAdaptor(on_off_ep2)),
+            )
+            .chain(
+                |e, c| e == 2 && c == BridgedHandler::CLUSTER.id,
+                Async(BridgedHandler::new(Dataver::new_rand(&mut rand)).adapt()),
+            )
+            .chain(
+                |e, c| e == 3 && c == desc::DescHandler::CLUSTER.id,
+                Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
+            )
+            .chain(
+                |e, c| e == 3 && c == groups::GroupsHandler::CLUSTER.id,
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+            )
+            .chain(
+                |e, c| e == 3 && c == LightOnOffLogic::CLUSTER.id,
+                Async(on_off::HandlerAdaptor(on_off_ep3)),
+            )
+            .chain(
+                |e, c| e == 3 && c == BridgedHandler::CLUSTER.id,
+                Async(BridgedHandler::new(Dataver::new_rand(&mut rand)).adapt()),
+            ),
     )
 }
 
@@ -453,7 +347,9 @@ impl bridged_device_basic_information::ClusterHandler for BridgedHandler {
         ctx: impl ReadContext,
         builder: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        builder.set(Self::default_light_name(ctx.endpt()))
+        Ok(builder.set(Self::default_light_name(
+            ctx.endpt().unwrap_or_default(),
+        ))?)
     }
 
     /// Returns the node label for the bridged endpoint.
@@ -462,7 +358,9 @@ impl bridged_device_basic_information::ClusterHandler for BridgedHandler {
         ctx: impl ReadContext,
         builder: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        builder.set(Self::default_light_name(ctx.endpt()))
+        Ok(builder.set(Self::default_light_name(
+            ctx.endpt().unwrap_or_default(),
+        ))?)
     }
 
     /// Reports the bridged endpoint as reachable.
@@ -476,7 +374,9 @@ impl bridged_device_basic_information::ClusterHandler for BridgedHandler {
         ctx: impl ReadContext,
         builder: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        builder.set(Self::default_light_unique_id(ctx.endpt()))
+        Ok(builder.set(Self::default_light_unique_id(
+            ctx.endpt().unwrap_or_default(),
+        ))?)
     }
 
     /// Accepts keep-active requests without additional handling.
@@ -519,13 +419,18 @@ impl OtaRequestorHandler {
 }
 
 impl Handler for OtaRequestorHandler {
+    /// Marks the data version as changed.
+    fn bump_dataver(&self, _ctx: impl MatchContext) {
+        self.dataver.changed();
+    }
+
     /// Serves OTA Requestor attribute reads.
     fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
         let attr = ctx.attr();
 
         if attr.is_system() {
             if let Some(writer) = reply.with_dataver(self.dataver.get())? {
-                return attr.cluster()?.read(attr, writer);
+                return attr.cluster(ctx.metadata(), |cluster| cluster.read(attr, writer));
             }
 
             return Ok(());
