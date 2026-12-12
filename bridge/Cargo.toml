@@ -3,6 +3,9 @@ name = "matter-bridge"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+ble = ["rs-matter/zbus"]
+
 [dependencies]
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }

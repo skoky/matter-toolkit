@@ -154,13 +154,16 @@ fn render_commissioned_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+#[cfg(not(feature = "ble"))]
+const OVERVIEW_KEYS: &str =
+    "Tab/←/→ switch pane  ↑↓ select  r refresh  c commission  Enter/m manage  q quit";
+#[cfg(feature = "ble")]
+const OVERVIEW_KEYS: &str = "Tab/←/→ switch pane  ↑↓ select  r refresh  c commission  w BLE+Wi-Fi commission  Enter/m manage  q quit";
+
 fn overview_footer(app: &App) -> Paragraph<'static> {
     Paragraph::new(vec![
         Line::from(Span::styled(app.status.clone(), status_style(app.status_kind))),
-        Line::from(Span::styled(
-            "Tab/←/→ switch pane  ↑↓ select  r refresh  c commission  Enter/m manage  q quit",
-            Style::new().dim(),
-        )),
+        Line::from(Span::styled(OVERVIEW_KEYS, Style::new().dim())),
     ])
     .block(
         Block::new()
@@ -396,7 +399,12 @@ fn draw_modal(frame: &mut Frame<'_>, modal: &Modal) {
             frame.render_widget(paragraph, area);
         }
         Modal::Input(dialog) => {
-            draw_input_box(frame, area, &dialog.title, &dialog.value, &dialog.help);
+            let value = if dialog.secret {
+                "*".repeat(dialog.value.chars().count())
+            } else {
+                dialog.value.clone()
+            };
+            draw_input_box(frame, area, &dialog.title, &value, &dialog.help);
         }
         Modal::Action(dialog) => {
             draw_action_dialog(frame, area, dialog);

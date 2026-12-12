@@ -14,16 +14,14 @@ use rs_matter::dm::devices::{
 };
 use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter::dm::networks::SysNetifs;
-use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::{
     Access, Async, Attribute, Cluster, DataModel, Dataver, DeviceType, EmptyHandler, Endpoint, Handler,
     InvokeContext, MatchContext, Node, NonBlockingHandler, Quality, ReadContext, ReadReply, Reply,
     WriteContext,
 };
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::persist::{DirKvBlobStore, VENDOR_KEYS_START};
+use rs_matter::persist::{DirKvBlobStore, KvBlobStoreAccess, VENDOR_KEYS_START};
 use rs_matter::stack::MatterStack;
-use rs_matter::stack::eth::PreexistingEthernet;
 use rs_matter::stack::net::std::StdNetStack;
 use rs_matter::tlv::{TLVBuilderParent, Utf8StrBuilder};
 use rs_matter::transport::network::mdns::builtin::BuiltinMdns;
@@ -47,11 +45,26 @@ const OTA_REQUESTOR_CLUSTER_ID: u32 = 0x002A;
 /// Attribute identifier for the default OTA provider list.
 const OTA_REQUESTOR_DEFAULT_PROVIDERS_ATTR_ID: u32 = 0;
 
+/// The network the bridge is on: Ethernet (or an already connected Wi-Fi) by default.
+#[cfg(not(feature = "ble"))]
+type Network = rs_matter::dm::networks::eth::EthNetwork<'static>;
+/// The network the bridge is on: Wi-Fi provisioned over BLE with the `ble` feature.
+#[cfg(feature = "ble")]
+type Network = rs_matter::dm::networks::wireless::WifiNetworks;
+
 /// The bump allocator size of the Matter stack, in bytes.
+#[cfg(not(feature = "ble"))]
 const BUMP_SIZE: usize = 32 * 1024;
+/// The bump allocator size of the Matter stack, in bytes.
+#[cfg(feature = "ble")]
+const BUMP_SIZE: usize = 64 * 1024;
+
+/// Wi-Fi interface used when `WIFI_INTERFACE` is not set.
+#[cfg(feature = "ble")]
+const DEFAULT_WIFI_INTERFACE: &str = "wlan0";
 
 /// The stack is allocated statically to avoid program stack blowups.
-static MATTER_STACK: StaticCell<MatterStack<BUMP_SIZE, EthNetwork>> = StaticCell::new();
+static MATTER_STACK: StaticCell<MatterStack<BUMP_SIZE, Network>> = StaticCell::new();
 
 /// Starts the bridge inside the current Tokio runtime.
 pub async fn run_bridge() -> Result<(), Error> {
@@ -85,16 +98,70 @@ pub async fn run_bridge() -> Result<(), Error> {
     let on_off_handler_ep2 = create_light_handler(&mut rand, 2, VENDOR_KEYS_START + 0x10);
     let on_off_handler_ep3 = create_light_handler(&mut rand, 3, VENDOR_KEYS_START + 0x11);
 
+    let handler = data_model(
+        stack.matter(),
+        node,
+        rand,
+        &on_off_handler_ep2,
+        &on_off_handler_ep3,
+    );
+
+    run_stack(stack, &crypto, handler, kv).await
+}
+
+/// Runs the stack on the already configured host network.
+#[cfg(not(feature = "ble"))]
+async fn run_stack(
+    stack: &MatterStack<'_, BUMP_SIZE, Network>,
+    crypto: impl Crypto,
+    handler: impl DataModel,
+    kv: impl KvBlobStoreAccess,
+) -> Result<(), Error> {
+    use rs_matter::stack::eth::PreexistingEthernet;
+
     let matter = pin!(stack.run_eth(
         PreexistingEthernet::new(StdNetStack::new(), SysNetifs, &(), BuiltinMdns::new()),
-        &crypto,
-        data_model(
-            stack.matter(),
-            node,
-            rand,
-            &on_off_handler_ep2,
-            &on_off_handler_ep3
+        crypto,
+        handler,
+        kv,
+        (),
+    ));
+
+    matter.await
+}
+
+/// Runs the stack with BLE commissioning (BlueZ) and Wi-Fi provisioning (NetworkManager).
+///
+/// BLE is only used while the bridge is not connected to Wi-Fi; once a commissioner
+/// has provisioned the Wi-Fi credentials, the bridge continues over Wi-Fi only.
+#[cfg(feature = "ble")]
+async fn run_stack(
+    stack: &MatterStack<'_, BUMP_SIZE, Network>,
+    crypto: impl Crypto,
+    handler: impl DataModel,
+    kv: impl KvBlobStoreAccess,
+) -> Result<(), Error> {
+    use rs_matter::dm::networks::wifi::nm::NetMgrCtl;
+    use rs_matter::stack::ble::BluezGattPeripheral;
+    use rs_matter::stack::wireless::PreexistingWireless;
+    use rs_matter::utils::zbus::Connection;
+
+    let wifi_interface =
+        std::env::var("WIFI_INTERFACE").unwrap_or_else(|_| DEFAULT_WIFI_INTERFACE.to_string());
+    log::info!("BLE commissioning enabled, Wi-Fi interface {wifi_interface} managed by NetworkManager");
+
+    let connection = Connection::system().await?;
+
+    let matter = pin!(stack.run_wifi_no_coex(
+        PreexistingWireless::new(
+            StdNetStack::new(),
+            SysNetifs,
+            NetMgrCtl::new(&connection, &wifi_interface),
+            BuiltinMdns::new(),
+            BluezGattPeripheral::new(&connection, None),
         ),
+        crypto,
+        handler,
         kv,
         (),
     ));
@@ -194,10 +261,18 @@ const NODE_SINGLE_LIGHT: Node<'static> = Node {
     endpoints: &[ROOT_ENDPOINT, AGGREGATOR_ENDPOINT, light_endpoint(2)],
 };
 
+#[cfg(not(feature = "ble"))]
 const ROOT_ENDPOINT: Endpoint<'static> = Endpoint::new(
     ROOT_ENDPOINT_ID,
     devices!(DEV_TYPE_ROOT_NODE),
     clusters!(eth; OtaRequestorHandler::CLUSTER),
+);
+
+#[cfg(feature = "ble")]
+const ROOT_ENDPOINT: Endpoint<'static> = Endpoint::new(
+    ROOT_ENDPOINT_ID,
+    devices!(DEV_TYPE_ROOT_NODE),
+    clusters!(wifi; OtaRequestorHandler::CLUSTER),
 );
 
 const AGGREGATOR_ENDPOINT: Endpoint<'static> = Endpoint::new(
@@ -235,7 +310,7 @@ fn data_model<'a>(
         EmptyHandler
             .chain(
                 |e, c| e == ROOT_ENDPOINT_ID && c != OTA_REQUESTOR_CLUSTER_ID,
-                Async(MatterStack::<0, EthNetwork>::root_handler(
+                Async(MatterStack::<0, Network>::root_handler(
                     matter,
                     &(),
                     rand,

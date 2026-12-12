@@ -30,6 +30,29 @@ pub fn parse_setup_code(input: &str) -> Result<u32> {
     ))
 }
 
+/// Parses a setup code for BLE commissioning, which needs the discriminator as well
+/// as the passcode, so only a manual pairing code or a QR payload is accepted.
+#[cfg(feature = "ble")]
+pub fn parse_ble_setup_code(input: &str) -> Result<matc::onboarding::OnboardingInfo> {
+    let trimmed = input.trim();
+
+    if let Some(qr_payload) = extract_qr_payload(trimmed) {
+        return matc::onboarding::decode_qr_payload(&qr_payload).context("invalid QR payload");
+    }
+
+    let numeric = trimmed.replace(['-', ' '], "");
+    if (numeric.len() == 11 || numeric.len() == 21)
+        && numeric.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return matc::onboarding::decode_manual_pairing_code(&numeric)
+            .context("invalid manual pairing code");
+    }
+
+    Err(anyhow!(
+        "BLE commissioning needs a manual pairing code or an MT: QR payload; an 8-digit passcode has no discriminator"
+    ))
+}
+
 fn extract_qr_payload(input: &str) -> Option<String> {
     if input.starts_with("MT:") {
         return Some(input.to_string());
@@ -147,6 +170,20 @@ mod tests {
             .unwrap(),
             20202021
         );
+    }
+
+    #[cfg(feature = "ble")]
+    #[test]
+    fn parses_ble_setup_codes() {
+        let manual = super::parse_ble_setup_code("3497-011-2332").unwrap();
+        assert_eq!(manual.passcode, 20202021);
+        assert!(manual.is_short_discriminator);
+
+        let qr = super::parse_ble_setup_code("MT:Y.K9042C00KA0648G00").unwrap();
+        assert_eq!(qr.passcode, 20202021);
+        assert!(!qr.is_short_discriminator);
+
+        assert!(super::parse_ble_setup_code("20202021").is_err());
     }
 
     #[test]

@@ -3,6 +3,9 @@ name = "matter-client"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+ble = ["matc/ble"]
+
 [dependencies]
 anyhow = "1"
 env_logger = "0.11"

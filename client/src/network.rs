@@ -77,15 +77,40 @@ fn to_commissionable_device(info: ResolvedService) -> CommissionableDevice {
     }
 }
 
+/// Extracts the node ID from an operational instance name `<fabric>-<node>._matter._tcp.local.`.
+fn operational_node_id(fullname: &str) -> Option<u64> {
+    let instance = fullname.split('.').next()?;
+    let (_, node) = instance.rsplit_once('-')?;
+    u64::from_str_radix(node, 16).ok()
+}
+
+/// Finds the operational address of a commissioned node by browsing `_matter._tcp`.
+#[cfg(feature = "ble")]
+pub fn find_operational_address(node_id: u64, timeout: Duration) -> Result<Option<String>> {
+    Ok(browse_devices("_matter._tcp.local.", timeout)?
+        .into_iter()
+        .find(|info| operational_node_id(info.get_fullname()) == Some(node_id))
+        .map(|info| {
+            first_socket_addr(
+                &sort_ips(info.get_addresses().iter().map(|ip| ip.to_ip_addr()).collect()),
+                info.get_port(),
+            )
+        }))
+}
+
 fn to_commissioned_device(info: ResolvedService, state: &AppState) -> CommissionedDevice {
     let address = first_socket_addr(
         &sort_ips(info.get_addresses().iter().map(|ip| ip.to_ip_addr()).collect()),
         info.get_port(),
     );
+    let node_id = operational_node_id(info.get_fullname());
     let known = state
         .devices
         .iter()
         .find(|d| d.last_address == address)
+        .or_else(|| {
+            node_id.and_then(|node_id| state.devices.iter().find(|d| d.node_id == node_id))
+        })
         .cloned();
 
     CommissionedDevice {
@@ -93,5 +118,19 @@ fn to_commissioned_device(info: ResolvedService, state: &AppState) -> Commission
         addresses: sort_ips(info.get_addresses().iter().map(|ip| ip.to_ip_addr()).collect()),
         port: info.get_port(),
         known,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::operational_node_id;
+
+    #[test]
+    fn parses_operational_node_id() {
+        assert_eq!(
+            operational_node_id("87E1B004E235A130-0000000000001001._matter._tcp.local."),
+            Some(0x1001)
+        );
+        assert_eq!(operational_node_id("bridge-test._matterc._udp.local."), None);
     }
 }
