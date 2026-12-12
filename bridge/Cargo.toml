@@ -4,13 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-async-io = "2"
-embassy-time = { version = "0.5", features = ["std", "generic-queue-64"] }
+embassy-time = { version = "0.5", features = ["std"] }
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
 env_logger = "0.11"
-if-addrs = "0.15"
 log = "0.4"
-rand = { version = "0.8", features = ["std", "std_rng"] }
-rs-matter = { git = "https://github.com/skoky/rs-matter", branch = "subst_fix_older_version", features = ["async-io", "max-groups-per-fabric-12", "max-group-keys-per-fabric-2", "max-group-endpoints-per-fabric-3"] }
-socket2 = { version = "0.5", features = ["all"] }
+rand = { version = "0.10", features = ["std", "std_rng", "sys_rng", "thread_rng"] }
+rs-matter = { version = "0.5.1", features = ["groups", "max-groups-per-fabric-12", "max-group-keys-per-fabric-2", "max-group-endpoints-per-fabric-3"] }
+static_cell = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 #image = { version = "0.25", default-features = false, features = ["png"] }

@@ -6,7 +6,7 @@ Commissioning is currently only implemented for devices already connected to the
 
 For terminology and more information, see the [CSA's Matter website](https://csa-iot.org/all-solutions/matter/). The code uses a Rust-based implementation of the protocol, utilizing the crate `rs-matter` for the bridge and `mattc` for the client.
 
-Both the bridge and client have only been tested on Ubuntu Linux (x86-64) and Raspberry Pi (arm64). The OS is important here because of the implementation of mDNS, which Matter uses for broadcasting commissionable devices. This is implemented in the `mdns` module. The implementation may need to be changed or updated for other operating systems. The `rs-matter` crate already has multiple implementations that can be reused.
+Both the bridge and client have only been tested on Ubuntu Linux (x86-64) and Raspberry Pi (arm64). The OS is important here because of the implementation of mDNS, which Matter uses for broadcasting commissionable devices. The bridge uses the built-in mDNS responder of the `rs-matter` stack, which picks the network interface automatically (it prefers an interface with both IPv4 and link-local IPv6 addresses). The `rs-matter` crate has other mDNS implementations (Avahi, systemd-resolved, zeroconf) that can be swapped in for other operating systems.
 
 The CSA requires production devices to be certified. This example is, of course, not certified. When commissioning—i.e., pairing with standard products like Siri or Alexa—they will warn you about the missing certification. This is just a formality, and you can continue the commissioning process.
 
@@ -18,7 +18,7 @@ The bridge can also include custom logic. For example, a light can be configured
 
 Additionally, the bridge does not have to offer 2 lights for commissioning. Check the usage of the `SECOND_LIGHT_ENABLED` environment variable in `lib.rs` to configure whether one or two lights are presented to the commissioning party.
 
-The bridge code uses Tokio to start multiple tasks once activated. The original code from the `rs-matter` crate uses Embassy, which is recommended for smaller devices. It is easy to switch; you just need to replace Tokio's `select!` macro in `lib.rs`.
+The bridge is built on `rs-matter`'s `MatterStack`, which runs transport, mDNS and the data model as a single future. The bridge awaits that future inside Tokio, but any executor works; the `rs-matter` examples use a plain `block_on`, and Embassy is recommended for smaller devices.
 
 **Known issues:**
 * Once the bridge is commissioned and restarted, the first command fails with an unknown session error. The second and subsequent commands seem to work correctly.
